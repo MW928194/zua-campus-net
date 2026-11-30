@@ -9,14 +9,18 @@ $script:EncUtf8 = New-Object System.Text.UTF8Encoding($false)
 
 function Get-DefaultCfg {
     $c = [ordered]@{
-        portalHost            = '202.196.169.166'
-        wlanacname            = 'ZZHK-ZAX-BRAS'
-        wlanacip              = '10.0.1.10'
-        wlanInterface         = 'WLAN'
-        onlineCheckSeconds    = 10
-        internetCheckSeconds  = 60
-        campusSsids           = @('ZUA-*')
-        gatewayProbes         = @(
+        portalHost             = '202.196.169.166'
+        wlanacname             = 'ZZHK-ZAX-BRAS'
+        wlanacip               = '10.0.1.10'
+        wlanInterface          = 'WLAN'
+        onlineCheckSeconds     = 10   # 在线时查门户状态间隔
+        internetCheckSeconds   = 60   # 在线时真实联网抽检间隔
+        ssidRefreshSeconds     = 15   # SSID 缓存刷新间隔
+        offCampusCheckSeconds  = 15   # 非校园网待机时的检查间隔
+        offCampusProbeMinutes  = 10   # 非校园网待机多久做一次兜底完整探测
+        maxLogBytes            = 2097152  # login.log 超过 2MB 轮转
+        campusSsids            = @('ZUA-*')
+        gatewayProbes          = @(
             'http://www.msftconnecttest.com/redirect',
             'http://connect.rom.miui.com/generate_204'
         )

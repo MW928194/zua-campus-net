@@ -48,6 +48,13 @@ if (Test-Path $script:CfgFile) {
         foreach ($p in $j.PSObject.Properties) { if ($null -ne $p.Value) { $script:cfg[$p.Name] = $p.Value } }
     } catch {}
 }
+# 配置边界保护：间隔被改成 0/负数时会导致空转，这里兜底
+if ([int]$script:cfg.onlineCheckSeconds -lt 3) { $script:cfg.onlineCheckSeconds = 3 }
+if ([int]$script:cfg.internetCheckSeconds -lt 10) { $script:cfg.internetCheckSeconds = 10 }
+if ([int]$script:cfg.ssidRefreshSeconds -lt 5) { $script:cfg.ssidRefreshSeconds = 5 }
+if ([int]$script:cfg.offCampusCheckSeconds -lt 5) { $script:cfg.offCampusCheckSeconds = 5 }
+if ([double]$script:cfg.offCampusProbeMinutes -lt 1) { $script:cfg.offCampusProbeMinutes = 1 }
+if ([int64]$script:cfg.maxLogBytes -lt 0) { $script:cfg.maxLogBytes = 0 }
 
 # ---------- 诊断模式（不需要凭据） ----------
 if ($Diagnose) {
@@ -210,15 +217,34 @@ $lastHeartbeat = Get-Date
 $lastInternetCheck = Get-Date
 $ssidCache = ''
 $ssidCheckedAt = [datetime]::MinValue
-Write-Log 'watcher started v1.2.4'
+$offCampusCycles = 0
+
+# 日志轮转：超过 maxLogBytes 就备份成 login.log.1，避免常驻进程长期运行把日志写爆
+function Invoke-LogRotate {
+    try {
+        $maxBytes = [int64]$script:cfg.maxLogBytes
+        if ($maxBytes -le 0) { return }
+        $fi = Get-Item -LiteralPath $script:LogFile -ErrorAction SilentlyContinue
+        if ($fi -and $fi.Length -ge $maxBytes) {
+            Move-Item -LiteralPath $script:LogFile -Destination ($script:LogFile + '.1') -Force
+        }
+    } catch {}
+}
+Invoke-LogRotate
+Write-Log 'watcher started v1.2.5'
+
+# 非校园网待机时，多少轮做一次兜底完整探测（防 SSID 判断失误导致永久待机）
+$offCampusProbeEvery = [Math]::Max(1, [int]([double]$script:cfg.offCampusProbeMinutes * 60 / [int]$script:cfg.offCampusCheckSeconds))
+
 while ($true) {
     try {
-        # 心跳：每 6 小时记一条，便于确认守护进程是否还活着
+        # 心跳：每 6 小时记一条，便于确认守护进程是否还活着（顺带检查日志轮转）
         if (((Get-Date) - $lastHeartbeat).TotalHours -ge 6) {
             $hbSsid = '未知'
             if ($ssidCache) { $hbSsid = $ssidCache }
             Write-Log ('心跳：守护运行中（Wi-Fi=' + $hbSsid + '，状态=' + $lastState + '）')
             $lastHeartbeat = Get-Date
+            Invoke-LogRotate
         }
         if ((Test-Path $script:PauseFile) -and -not $IgnorePause) {
             if ($lastState -ne 'paused') {
@@ -229,12 +255,41 @@ while ($true) {
             Start-Sleep -Seconds 10
             continue
         }
-        # SSID 缓存（15 秒刷新一次）：只用于诊断提示和"是否在校园网"判断
-        if (((Get-Date) - $ssidCheckedAt).TotalSeconds -ge 15) {
+        # SSID 缓存：只用于诊断提示和"是否在校园网"判断
+        if (((Get-Date) - $ssidCheckedAt).TotalSeconds -ge [int]$script:cfg.ssidRefreshSeconds) {
             $ssidCache = Get-CurrentSsid
             $ssidCheckedAt = Get-Date
         }
-        $st = Get-PortalState
+        $st = $null
+        # ---- 非校园网快速路径（如手机热点）：只读 SSID，不向校园门户发任何请求 ----
+        # 这样在热点上不会每轮都卡 8 秒超时，也省电；SSID 一回到校园网就自动恢复登录。
+        if ($ssidCache -and -not (Test-CampusSsid -Ssid $ssidCache)) {
+            if ($lastState -ne ('off-campus:' + $ssidCache)) {
+                Write-Log ("当前 Wi-Fi「" + $ssidCache + "」不是校园网，待机中（切回校园网后会自动登录）")
+                $lastState = 'off-campus:' + $ssidCache
+                $offCampusCycles = 0
+            }
+            $offCampusCycles++
+            if ($Once) { Write-Log '当前不在校园网，退出'; exit 1 }
+            if ($offCampusCycles -lt $offCampusProbeEvery) {
+                Start-Sleep -Seconds ([int]$script:cfg.offCampusCheckSeconds)
+                continue
+            }
+            # 待机够久：做一次兜底探测。只有门户真的可达（说明 SSID 判断可能不对）才继续正常流程，
+            # 否则继续安静待机，绝不在热点上反复尝试登录。
+            $offCampusCycles = 0
+            $probe = Get-PortalState
+            if ($probe.State -eq 'Online' -or $probe.State -eq 'Offline') {
+                Write-Log ("注意：当前 Wi-Fi「" + $ssidCache + "」不在 campusSsids 里，但校园门户可达，按校园网继续处理（可把该名称补进 config.json 的 campusSsids）")
+                $st = $probe
+            } else {
+                Start-Sleep -Seconds ([int]$script:cfg.offCampusCheckSeconds)
+                continue
+            }
+        } else {
+            $offCampusCycles = 0
+        }
+        if (-not $st) { $st = Get-PortalState }
         if ($st.State -eq 'Online') {
             # 二次确认：门户说在线，还要真的能上网（防止门户/BRAS 会话状态残留）。
             # 公网探测不必每轮都做，按 internetCheckSeconds 抽检，减少无谓请求。
@@ -283,20 +338,23 @@ while ($true) {
             continue
         }
         if ($st.State -eq 'Unreachable') {
-            $wInfo = Get-WlanLocal
-            $ipText = '无 IP'
-            if ($wInfo) { $ipText = $wInfo.IP }
-            # 明确不在校园网（例如切到手机热点）：低频探测 + 只提示一次，避免刷日志
-            if ($ssidCache -and -not (Test-CampusSsid -Ssid $ssidCache)) {
-                if ($lastState -ne ('off-campus:' + $ssidCache)) {
-                    Write-Log ("当前 Wi-Fi「" + $ssidCache + "」不是校园网，待机中（切回校园网后会自动登录）")
-                    $lastState = 'off-campus:' + $ssidCache
-                }
-                if ($Once) { Write-Log '当前不在校园网，退出'; exit 1 }
-                Start-Sleep -Seconds 15
-                continue
-            }
+            # 刚进入不可达：强制刷新一次 SSID，避免用 15 秒前的旧缓存写出误导性日志
             if ($lastState -ne 'unreachable') {
+                $ssidCache = Get-CurrentSsid
+                $ssidCheckedAt = Get-Date
+                if ($ssidCache -and -not (Test-CampusSsid -Ssid $ssidCache)) {
+                    if ($lastState -ne ('off-campus:' + $ssidCache)) {
+                        Write-Log ("当前 Wi-Fi「" + $ssidCache + "」不是校园网，待机中（切回校园网后会自动登录）")
+                        $lastState = 'off-campus:' + $ssidCache
+                    }
+                    $offCampusCycles = 1
+                    if ($Once) { Write-Log '当前不在校园网，退出'; exit 1 }
+                    Start-Sleep -Seconds ([int]$script:cfg.offCampusCheckSeconds)
+                    continue
+                }
+                $wInfo = Get-WlanLocal
+                $ipText = '无 IP'
+                if ($wInfo) { $ipText = $wInfo.IP }
                 $ssidText = '未知'
                 if ($ssidCache) { $ssidText = $ssidCache }
                 Write-Log ("认证服务器不可达（Wi-Fi=" + $ssidText + "，IP=" + $ipText + "）: " + $st.Error)
@@ -325,6 +383,12 @@ while ($true) {
         } else {
             $fail++
             Write-Log "第 $fail 次失败: $($r.Message)"
+            # 账号/密码类错误给出明确指引（同学最常见的问题就是改过密码没更新凭据）
+            if ($r.ErrorText -and ($r.ErrorText -match '密码|用户|账号|不存在|错')) {
+                Write-Log '提示：门户提示账号或密码有问题。若密码已修改，请重新打开 GUI 点「一键安装 / 更新凭据」。'
+            } elseif ($fail -eq 3) {
+                Write-Log '提示：已连续失败 3 次，可用 GUI 的「快速自检」或「诊断.bat」查看详细情况。'
+            }
             if ($Once) { exit 1 }
             $waits = @(4, 15, 60, 120, 300, 600)
             $wait = $waits[[Math]::Min($fail - 1, $waits.Count - 1)]

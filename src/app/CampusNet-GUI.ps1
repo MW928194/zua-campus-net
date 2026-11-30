@@ -19,7 +19,7 @@ $script:RepoRoot      = Split-Path -Parent $script:SrcDir
 $script:RuntimeSource = Join-Path $script:SrcDir 'runtime'
 $script:CampusTargetDir = 'C:\CampusNet'
 $script:CampusTaskName  = 'CampusNet-AutoLogin'
-$script:Version = '1.2.4'
+$script:Version = '1.2.5'
 $script:ProjectName = '郑航校园网自动登录'
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -376,23 +376,32 @@ function Update-NetStatus {
     $script:lblNet.Text = '网络状态：检测中...'
     $script:lblNet.ForeColor = [System.Drawing.Color]::FromArgb(80, 80, 80)
     [System.Windows.Forms.Application]::DoEvents()
+    $ssid = ''
+    try { $ssid = Get-CurrentSsid } catch {}
+    $ssidSuffix = ''
+    if ($ssid) { $ssidSuffix = '（Wi-Fi：' + $ssid + '）' }
     try {
         $st = Get-PortalState -TimeoutSec 3
         switch ([string]$st.State) {
             'Online' {
-                $script:lblNet.Text = '网络状态：已认证，在线'
+                $script:lblNet.Text = '网络状态：已认证，在线' + $ssidSuffix
                 $script:lblNet.ForeColor = [System.Drawing.Color]::FromArgb(0, 120, 0)
             }
             'Offline' {
-                $script:lblNet.Text = '网络状态：已连校园网，未认证（守护会自动登录）'
+                $script:lblNet.Text = '网络状态：已连校园网，未认证（守护会自动登录）' + $ssidSuffix
                 $script:lblNet.ForeColor = [System.Drawing.Color]::FromArgb(170, 110, 0)
             }
             'Unreachable' {
-                $script:lblNet.Text = '网络状态：未连接校园网（请先连 ZUA-Student）'
-                $script:lblNet.ForeColor = [System.Drawing.Color]::FromArgb(160, 40, 40)
+                if ($ssid -and -not (Test-CampusSsid -Ssid $ssid)) {
+                    $script:lblNet.Text = '网络状态：当前 Wi-Fi「' + $ssid + '」不是校园网（守护待机中，切回 ZUA-Student 会自动登录）'
+                    $script:lblNet.ForeColor = [System.Drawing.Color]::FromArgb(170, 110, 0)
+                } else {
+                    $script:lblNet.Text = '网络状态：未连接校园网（请先连 ZUA-Student）' + $ssidSuffix
+                    $script:lblNet.ForeColor = [System.Drawing.Color]::FromArgb(160, 40, 40)
+                }
             }
             default {
-                $script:lblNet.Text = '网络状态：' + $st.State
+                $script:lblNet.Text = '网络状态：' + $st.State + $ssidSuffix
                 $script:lblNet.ForeColor = [System.Drawing.Color]::FromArgb(80, 80, 80)
             }
         }
