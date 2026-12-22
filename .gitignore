@@ -10,3 +10,6 @@ pause.flag
 Thumbs.db
 .DS_Store
 desktop.ini
+/dist/
+CampusNet-report-*.json
+*.bak

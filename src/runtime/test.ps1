@@ -36,6 +36,8 @@ if (Test-Path $cfgFile) {
     } catch {}
 }
 
+if (Test-Path -LiteralPath $pauseFile) { Say '当前已暂停，请在 GUI 确认后手动恢复再测试。'; exit 3 }
+if (-not (Test-CampusSsid (Get-CurrentSsid))) { Say '请先连接校园网。'; exit 3 }
 $paused = $false
 $logoutDone = $false
 $offlineAfterLogout = $false
@@ -138,11 +140,11 @@ try {
             Start-Sleep -Seconds 2
         }
         if ($final) { Say "最终门户状态: $($final.State)" } else { Say '最终门户状态: 未知' }
-        if ($final -and $final.State -eq 'Online') {
+        if ($final -and $final.State -eq 'Online' -and $code -eq 0 -and (Test-InternetReachable)) {
             Say '>>> 测试通过：脚本在离线状态下自动完成了认证，网络已恢复。'
             $result = 0
         } else {
-            Say '>>> 测试未通过：脚本未能恢复网络。请先用 Edge 手动登录，再把 测试报告.txt 反馈排查。'
+            Say '>>> 测试未通过：脚本未能恢复网络。请先用 Edge 手动登录，再从 GUI 导出脱敏报告。'
             Say '正在打开校园网认证页（Edge 点两下即可手动登录）...'
             try { Start-Process 'http://202.196.169.166/' } catch {}
             $result = 1
@@ -159,7 +161,7 @@ try {
     Say ("测试异常: " + $_.Exception.Message)
     $result = 1
 } finally {
-    if ($paused -and (Test-Path $pauseFile)) {
+    if ($paused -and (Test-Path $pauseFile) -and (Get-Content -LiteralPath $pauseFile -First 1) -eq 'test') {
         Remove-Item -LiteralPath $pauseFile -Force -ErrorAction SilentlyContinue
         Say '已恢复后台守护进程（删除 pause.flag）'
     }

@@ -17,9 +17,8 @@ function Get-DefaultCfg {
         internetCheckSeconds   = 60   # 在线时真实联网抽检间隔
         ssidRefreshSeconds     = 15   # SSID 缓存刷新间隔
         offCampusCheckSeconds  = 15   # 非校园网待机时的检查间隔
-        offCampusProbeMinutes  = 10   # 非校园网待机多久做一次兜底完整探测
         maxLogBytes            = 2097152  # login.log 超过 2MB 轮转
-        campusSsids            = @('ZUA-*')
+        campusSsids            = @('ZUA-Student')
         gatewayProbes          = @(
             'http://www.msftconnecttest.com/redirect',
             'http://connect.rom.miui.com/generate_204'
@@ -46,7 +45,16 @@ function Invoke-Http {
         [switch]$NoRedirect,
         [int]$TimeoutSec = 8
     )
+    if ($Method -eq 'POST') {
+        $target = [uri]$Url
+        if ($target.GetLeftPart([UriPartial]::Authority) -cne 'http://202.196.169.166' -or $target.UserInfo) {
+            throw '拒绝向非指定门户提交表单'
+        }
+        if (-not (Test-CampusSsid -Ssid (Get-CurrentSsid))) { throw '未确认校园网，已阻止提交' }
+        $NoRedirect = $true
+    }
     $req = [System.Net.HttpWebRequest]::Create($Url)
+    if ($Method -eq 'POST') { $req.Proxy = $null }
     $req.Method = $Method
     $req.UserAgent = $script:UA
     $req.Timeout = $TimeoutSec * 1000
@@ -277,13 +285,14 @@ function Complete-LoginUrl {
 }
 
 # 读取当前 Wi-Fi 的 SSID。优先 netsh（真实 SSID，约 130ms）；
-# 若拿不到（例如 SYSTEM 会话下 netsh 受限），退回 Get-NetConnectionProfile（名称可能带 " 2" 后缀，通配符可匹配）。
+# 若拿不到（例如 SYSTEM 会话下 netsh 受限），退回 Get-NetConnectionProfile（仅接受配置中的完整名称）。
 function Get-CurrentSsid {
     try {
         $out = (& netsh wlan show interfaces 2>$null | Out-String)
-        $m = [regex]::Match($out, '(?m)^\s*SSID\s*:\s*(.+?)\s*$')
-        if ($m.Success) {
-            $ssid = $m.Groups[1].Value.Trim()
+        $names = [regex]::Matches($out, '(?m)^[ \t]*SSID[ \t]*:[ \t]*([^\r\n]+)\r?$')
+        if ($names.Count -gt 1) { return '' }
+        if ($names.Count -eq 1) {
+            $ssid = $names[0].Groups[1].Value.Trim()
             if ($ssid) { return $ssid }
         }
     } catch {}
@@ -292,29 +301,33 @@ function Get-CurrentSsid {
         $cp = Get-NetConnectionProfile -ErrorAction SilentlyContinue |
             Where-Object { $_.InterfaceAlias -eq $alias } |
             Select-Object -First 1
-        if ($cp -and $cp.Name) { return [string]$cp.Name }
+        if ($cp -and $cp.Name -and $cp.Name -notmatch '^(正在识别|正在辨识|Identifying|Unidentified network|未识别的网络)') { return [string]$cp.Name }
     } catch {}
     return ''
 }
 
-# SSID 是否属于校园网（支持 * 通配符）。列表为空或 SSID 未知时返回 $true（不阻止任何行为）
+# 仅允许明确配置的名称。旧版默认通配符按学生网处理。
 function Test-CampusSsid {
     param([string]$Ssid)
-    if (-not $Ssid) { return $true }
-    $list = @($script:cfg.campusSsids)
-    if ($list.Count -eq 0) { return $true }
-    foreach ($p in $list) {
-        if (-not $p) { continue }
-        if ($Ssid -like $p) { return $true }
+    if (-not $Ssid) { return $false }
+    foreach ($name in $script:cfg.campusSsids) {
+        if ($name -eq 'ZUA-*') { $name = 'ZUA-Student' }
+        if ($name -ceq $Ssid) { return $true }
     }
     return $false
+}
+
+function Test-CredentialError {
+    param([string]$Text)
+    return $Text -match '(密码|口令)(错误|不正确|有误)|(?:用户(?:名)?|账[户号]|帐号)(不存在|已?冻结|已?锁定|已?停用)'
 }
 
 # 真实互联网连通性：只看公网探测，不信任门户状态。
 # 用于识别"门户显示在线、但网关实际还在拦截"的残留会话（v1.2.3 修复）。
 function Test-InternetReachable {
+    param([int]$TimeoutSec = 3)
     foreach ($u in @('http://connect.rom.miui.com/generate_204', 'http://www.msftconnecttest.com/connecttest.txt')) {
-        try { $r = Invoke-Http -Url $u -NoRedirect -TimeoutSec 5 } catch { continue }
+        try { $r = Invoke-Http -Url $u -NoRedirect -TimeoutSec $TimeoutSec } catch { continue }
         if ($r.Status -eq 204 -and $u -match 'generate_204') { return $true }
         if ($r.Status -eq 200 -and $r.Content -match '(?i)Microsoft Connect Test') { return $true }
     }
@@ -332,6 +345,7 @@ function Test-Online {
 function Test-CampusPassword {
     param([string]$UserId, [string]$Password, [int]$TimeoutSec = 10)
     try {
+        if (-not (Test-CampusSsid (Get-CurrentSsid))) { return @{ Ok = $true; Msg = '未确认校园网，跳过密码校验' } }
         $w = Get-WlanLocal
         $u = Build-LoginUrl -Wlan $w
         $jar = New-Object System.Net.CookieContainer
@@ -350,10 +364,10 @@ function Test-CampusPassword {
         $resp = Invoke-Http -Url $action -Method 'POST' -Body (ConvertTo-FormBody -Fields $f) -Cookies $jar -Referer $u -TimeoutSec ($TimeoutSec + 5)
         $err = Extract-PortalError -Html $resp.Content
         if ($err) {
-            if ($err -match '密码错误|密码不正确|密码有误|账号或密码|用户名或密码|账号不存在|用户不存在') {
+            if (Test-CredentialError $err) {
                 return @{ Ok = $false; Msg = $err }
             }
-            return @{ Ok = $true; Msg = ('认证服务器提示: ' + $err + '（视为通过）') }
+            return @{ Ok = $true; Msg = ('认证服务器提示: ' + $err + '（未确认密码）') }
         }
         if ($resp.Content -match 'id="connUserId"|id="auth_success"') { return @{ Ok = $true; Msg = '认证成功' } }
         return @{ Ok = $true; Msg = '请求已提交（未返回错误）' }

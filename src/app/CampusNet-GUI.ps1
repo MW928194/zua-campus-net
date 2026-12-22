@@ -19,7 +19,7 @@ $script:RepoRoot      = Split-Path -Parent $script:SrcDir
 $script:RuntimeSource = Join-Path $script:SrcDir 'runtime'
 $script:CampusTargetDir = 'C:\CampusNet'
 $script:CampusTaskName  = 'CampusNet-AutoLogin'
-$script:Version = '1.2.5'
+$script:Version = '1.3.0'
 $script:ProjectName = '郑航校园网自动登录'
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -41,9 +41,10 @@ if (-not $script:IsAdmin -and -not $SelfTest) {
 # ---------- 载入运行时 ----------
 . (Join-Path $script:RuntimeSource 'portal-lib.ps1')
 . (Join-Path $script:RuntimeSource 'install-lib.ps1')
+. (Join-Path $script:AppDir 'report.ps1')
 $script:cfg = Get-DefaultCfg
 $script:installedCfgFile = Join-Path $script:CampusTargetDir 'config.json'
-if (Test-Path $script:installedCfgFile) {
+if (-not $SelfTest -and (Test-Path $script:installedCfgFile)) {
     try {
         $j = Get-Content -LiteralPath $script:installedCfgFile -Raw | ConvertFrom-Json
         foreach ($p in $j.PSObject.Properties) { if ($null -ne $p.Value) { $script:cfg[$p.Name] = $p.Value } }
@@ -219,8 +220,15 @@ function New-MainForm {
     $script:btnLog.Size = New-Object System.Drawing.Size(80, 32)
     $grpMaint.Controls.Add($script:btnLog)
 
+    $export = New-Object Windows.Forms.Button
+    $export.Text = '导出脱敏报告'
+    $export.Location = New-Object Drawing.Point(476, 64)
+    $export.Size = New-Object Drawing.Size(126, 28)
+    $export.Add_Click({ Export-SafeReport })
+    $grpMaint.Controls.Add($export)
+
     $lblMaintTip = New-Object System.Windows.Forms.Label
-    $lblMaintTip.Text = '「真实断网测试」会主动下线并测试自动重连，期间断网约 10~30 秒。'
+    $lblMaintTip.Text = '「真实断网测试」会主动下线，期间网络将中断。'
     $lblMaintTip.Font = $fontSmall
     $lblMaintTip.ForeColor = [System.Drawing.Color]::FromArgb(110, 110, 110)
     $lblMaintTip.AutoSize = $true
@@ -274,6 +282,7 @@ function New-MainForm {
 
     $script:btnCopyLog.Add_Click({
         try {
+            if ([Windows.Forms.MessageBox]::Show('日志可能含 IP、网卡地址等信息。对外反馈请用「导出脱敏报告」。仍要复制吗？','隐私提示','YesNo','Warning') -ne 'Yes') { return }
             [System.Windows.Forms.Clipboard]::SetText($script:txtLog.Text)
             Append-Log '日志已复制到剪贴板'
         } catch {
@@ -309,7 +318,10 @@ function New-MainForm {
     $script:btnLog.Add_Click({ Do-OpenLog })
     $linkHelp.Add_Click({ Show-Help })
 
-    $script:timer.Add_Tick({ Update-Status })
+    $script:timer.Add_Tick({ Update-Status; Update-NetStatus })
+    $script:resultTimer = New-Object System.Windows.Forms.Timer
+    $script:resultTimer.Interval = 250
+    $script:resultTimer.Add_Tick({ Complete-NetStatus })
 
     $script:form = $form
     return $form
@@ -335,15 +347,15 @@ function Update-Status {
         if ($info.AccountId) { $taskText += '    账号：' + $info.AccountId }
         $script:lblTask.Text = $taskText
 
-        if ($info.WatcherPids.Count -gt 0) {
+        if ($info.Paused) {
+            $script:lblRun.Text = '守护进程：已暂停，请检查日志后恢复或更新凭据'
+            $script:lblRun.ForeColor = [System.Drawing.Color]::DarkOrange
+        } elseif ($info.WatcherPids.Count -gt 0) {
             $script:lblRun.Text = '守护进程：运行中（PID ' + ($info.WatcherPids -join ', ') + '）'
             $script:lblRun.ForeColor = [System.Drawing.Color]::FromArgb(0, 120, 0)
         } elseif ($info.TaskState -eq 'Running' -and -not $info.Paused) {
             $script:lblRun.Text = '守护进程：运行中（计划任务）'
             $script:lblRun.ForeColor = [System.Drawing.Color]::FromArgb(0, 120, 0)
-        } elseif ($info.Paused) {
-            $script:lblRun.Text = '守护进程：已暂停（运行中的进程会在下个周期停止动作）'
-            $script:lblRun.ForeColor = [System.Drawing.Color]::FromArgb(170, 110, 0)
         } elseif ($info.Installed) {
             $script:lblRun.Text = '守护进程：未运行（计划任务会在开机/登录时启动）'
             $script:lblRun.ForeColor = [System.Drawing.Color]::FromArgb(160, 40, 40)
@@ -373,45 +385,113 @@ function Update-Status {
 }
 
 function Update-NetStatus {
-    $script:lblNet.Text = '网络状态：检测中...'
-    $script:lblNet.ForeColor = [System.Drawing.Color]::FromArgb(80, 80, 80)
-    [System.Windows.Forms.Application]::DoEvents()
-    $ssid = ''
-    try { $ssid = Get-CurrentSsid } catch {}
-    $ssidSuffix = ''
-    if ($ssid) { $ssidSuffix = '（Wi-Fi：' + $ssid + '）' }
+    if ($script:probe) { return }
+    if (-not $script:lastProbe) { $script:lblNet.Text = '网络状态：检测中...' }
+    $script:probe = [PowerShell]::Create()
     try {
-        $st = Get-PortalState -TimeoutSec 3
-        switch ([string]$st.State) {
-            'Online' {
-                $script:lblNet.Text = '网络状态：已认证，在线' + $ssidSuffix
-                $script:lblNet.ForeColor = [System.Drawing.Color]::FromArgb(0, 120, 0)
-            }
-            'Offline' {
-                $script:lblNet.Text = '网络状态：已连校园网，未认证（守护会自动登录）' + $ssidSuffix
-                $script:lblNet.ForeColor = [System.Drawing.Color]::FromArgb(170, 110, 0)
-            }
-            'Unreachable' {
-                if ($ssid -and -not (Test-CampusSsid -Ssid $ssid)) {
-                    $script:lblNet.Text = '网络状态：当前 Wi-Fi「' + $ssid + '」不是校园网（守护待机中，切回 ZUA-Student 会自动登录）'
-                    $script:lblNet.ForeColor = [System.Drawing.Color]::FromArgb(170, 110, 0)
-                } else {
-                    $script:lblNet.Text = '网络状态：未连接校园网（请先连 ZUA-Student）' + $ssidSuffix
-                    $script:lblNet.ForeColor = [System.Drawing.Color]::FromArgb(160, 40, 40)
-                }
-            }
-            default {
-                $script:lblNet.Text = '网络状态：' + $st.State + $ssidSuffix
-                $script:lblNet.ForeColor = [System.Drawing.Color]::FromArgb(80, 80, 80)
-            }
+        $worker = {
+            param($library, $config, $offlineTest)
+            $ErrorActionPreference = 'Stop'
+            . $library
+            if ($offlineTest) { return '非校园网，自动登录待机' }
+            $script:cfg = $config
+            $ssid = Get-CurrentSsid
+            if (-not $ssid) { return '等待识别 Wi-Fi' }
+            if (-not (Test-CampusSsid $ssid)) { return '非校园网，自动登录待机' }
+            $state = (Get-PortalState -TimeoutSec 3).State
+            if ($state -eq 'Offline') { return '校园网未认证' }
+            if ($state -ne 'Online') { return '无法确认门户状态' }
+            if (Test-InternetReachable -TimeoutSec 2) { return '门户已认证，公网可用' }
+            return '门户已认证，公网未确认'
         }
+        [void]$script:probe.AddScript($worker.ToString()).AddArgument((Join-Path $script:RuntimeSource 'portal-lib.ps1')).AddArgument($script:cfg).AddArgument([bool]$SelfTest)
+        $script:probeHandle = $script:probe.BeginInvoke()
+        $script:resultTimer.Start()
     } catch {
-        $script:lblNet.Text = '网络状态：检测失败（' + $_.Exception.Message + '）'
-        $script:lblNet.ForeColor = [System.Drawing.Color]::FromArgb(160, 40, 40)
+        $script:probe.Dispose()
+        $script:probe = $null
+        $script:lblNet.Text = '网络状态：无法启动检测'
     }
 }
 
+function Complete-NetStatus {
+    if (-not $script:probe -or -not $script:probeHandle.IsCompleted) { return }
+    $script:resultTimer.Stop()
+    try {
+        $result = $script:probe.EndInvoke($script:probeHandle)
+        $message = [string]$result[-1]
+        if (-not $message) { throw '无结果' }
+    } catch { $message = '检测失败' }
+    finally {
+        $script:probe.Dispose()
+        $script:probe = $null
+    }
+    $script:networkSummary = $message
+    $script:lastProbe = Get-Date -Format HH:mm:ss
+    $script:lblNet.Text = "网络状态：$message  （$script:lastProbe）"
+    $script:lblNet.ForeColor = if ($message -eq '门户已认证，公网可用') {
+        [Drawing.Color]::DarkGreen
+    } else { [Drawing.Color]::DarkGoldenrod }
+}
+
 # ============================ 动作 ============================
+function New-SafeReport($Info) {
+    # 只有导出时才查询历史，GUI 定时刷新不触发。
+    $history = if ($Info.LogFile) { Get-CampusHistory $Info.LogFile (Get-Date).AddDays(-30) -SkipWindows:$SelfTest }
+    $task = switch ($Info.TaskState) {
+        'Running' { 'running' }
+        'Ready' { 'ready' }
+        'Disabled' { 'disabled' }
+        default { 'unknown' }
+    }
+    $network = switch ($script:networkSummary) {
+        '非校园网，自动登录待机' { 'off-campus' }
+        '校园网未认证' { 'offline' }
+        '门户已认证，公网可用' { 'online' }
+        '门户已认证，公网未确认' { 'unverified' }
+        default { 'unknown' }
+    }
+    [ordered]@{
+        schema = 2
+        history = $history
+        guiVersion = $script:Version
+        powershell = $PSVersionTable.PSVersion.ToString()
+        windowsBuild = [Environment]::OSVersion.Version.Build
+        credentialFilePresent = [bool]$Info.Installed
+        paused = [bool]$Info.Paused
+        task = $task
+        network = $network
+        recentFailures = @($Info.LogTail -match '登录失败|重新认证失败|次失败').Count
+        recentCredentialErrors = @($Info.LogTail -match '账号或密码被拒绝').Count
+    } | ConvertTo-Json -Depth 6
+}
+
+function Export-SafeReport {
+    $dialog = New-Object Windows.Forms.SaveFileDialog
+    $dialog.Filter = 'JSON 报告|*.json'
+    $dialog.FileName = 'CampusNet-report-' + (Get-Date -Format yyyyMMdd-HHmmss) + '.json'
+    $dialog.Title = '保存最近 30 天的登录与网络事件（含本机时间，不含账号和网络名称）'
+    $dialog.InitialDirectory = [Environment]::GetFolderPath('DesktopDirectory')
+    try {
+        if ($dialog.ShowDialog() -ne 'OK') { return }
+        $info = Get-CampusInstallInfo
+        if (-not (Test-Path -LiteralPath $info.LogFile)) {
+            [Windows.Forms.MessageBox]::Show('还没有运行日志。请先安装，使用一段时间后再导出。') | Out-Null
+            return
+        }
+        $report = New-SafeReport $info
+        if ([IO.Path]::GetExtension($dialog.FileName) -ne '.json' -or
+            $dialog.FileName.StartsWith($script:CampusTargetDir + '\',[StringComparison]::OrdinalIgnoreCase)) {
+            [Windows.Forms.MessageBox]::Show('请将 JSON 文件保存到程序安装目录以外，例如桌面。') | Out-Null
+            return
+        }
+        Set-Content -LiteralPath $dialog.FileName -Value $report -Encoding UTF8
+        $count = ($report | ConvertFrom-Json).history.events.Count
+        [Windows.Forms.MessageBox]::Show("已保存 $count 条事件到本机。报告包含时间，请确认后再分享。", '导出完成') | Out-Null
+    } catch { [Windows.Forms.MessageBox]::Show('报告保存失败，请检查文件权限。') | Out-Null }
+    finally { $dialog.Dispose() }
+}
+
 function Do-Install {
     $uid = $script:txtUser.Text.Trim()
     $pwd = $script:txtPwd.Text
@@ -434,7 +514,8 @@ function Do-Install {
     try {
         Append-Log '检查校园网连接状态...'
         [System.Windows.Forms.Application]::DoEvents()
-        $st = Get-PortalState -TimeoutSec 3
+        $st = if (Test-CampusSsid (Get-CurrentSsid)) { Get-PortalState -TimeoutSec 3 }
+              else { @{ State = 'Unreachable' } }
         if ($st.State -eq 'Unreachable') {
             $ans = [System.Windows.Forms.MessageBox]::Show(
                 "当前似乎没有连接校园网（ZUA-Student），无法向学校服务器校验密码。`r`n`r`n建议先连上校园网再安装；也可以继续，但密码要等有网时才能验证。`r`n`r`n仍然继续安装吗？",
@@ -444,6 +525,7 @@ function Do-Install {
                 return
             }
         }
+        if ([Windows.Forms.MessageBox]::Show('校园网门户通过 HTTP 明文传输账号和密码。请仅在可信校园网使用。继续安装并允许自动登录吗？','认证安全提示','YesNo','Warning') -ne 'Yes') { return }
         Append-Log '正在向学校认证服务器校验账号密码（几秒钟）...'
         [System.Windows.Forms.Application]::DoEvents()
         $check = Test-CampusPassword -UserId $uid -Password $pwd
@@ -454,23 +536,14 @@ function Do-Install {
                 '校验失败', 'OK', 'Warning') | Out-Null
             return
         }
-        Append-Log '校验通过，正在安装并注册开机任务...'
+        Append-Log '正在安装并注册开机任务...'
         [System.Windows.Forms.Application]::DoEvents()
         $info = Install-CampusNet -UserId $uid -Password $pwd
         $script:txtPwd.Clear()
-        Append-Log '安装完成，守护进程已启动。正在做安装后自检...'
-        [System.Windows.Forms.Application]::DoEvents()
-        try {
-            $diag = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $script:CampusTargetDir 'login.ps1') -Diagnose 2>&1 | Out-String
-            foreach ($line in ($diag -split "`r?`n")) {
-                if ($line.Trim()) { Append-Log $line.Trim() }
-            }
-        } catch {
-            Append-Log ('安装后自检失败：' + $_.Exception.Message)
-        }
+        if ($info.TaskState -ne 'Running') { throw '计划任务尚未运行，请检查状态和日志。' }
         [System.Windows.Forms.MessageBox]::Show(
-            "安装成功！`r`n`r`n· 现在是：随时保持在线，掉线自动重连`r`n· 明天开机：锁屏界面就会自动登录，解锁即已联网`r`n`r`n建议点「真实断网测试」验证一次（约断网 10~30 秒）。",
-            '安装成功', 'OK', 'Information') | Out-Null
+            '已安装并启动守护进程。可以关闭本窗口。请保留程序，后续可用它导出脱敏报告、更新凭据或卸载。',
+            '安装完成', 'OK', 'Information') | Out-Null
         Update-Status
         Update-NetStatus
     } catch {
@@ -536,7 +609,7 @@ function Do-TogglePause {
     try {
         Set-CampusPaused -Paused (-not $info.Paused)
         if (-not $info.Paused) {
-            Append-Log '已暂停自动登录（不会自动重连；重启后恢复）。'
+            Append-Log '已暂停自动登录（不会自动重连；请手动恢复）。'
         } else {
             Append-Log '已恢复自动登录。'
         }
@@ -549,11 +622,12 @@ function Do-TogglePause {
 
 function Do-Uninstall {
     $r = [System.Windows.Forms.MessageBox]::Show(
-        "确定卸载？`r`n`r`n将停止后台守护、删除计划任务，并删除 C:\CampusNet 下的全部文件（含日志和加密凭据）。",
+        "确定卸载？`r`n`r`n将停止后台守护、删除计划任务，并删除程序文件、日志和加密凭据。需要反馈时请先导出报告。",
         '确认卸载', 'YesNo', 'Warning')
     if ($r -ne 'Yes') { return }
     try {
         $ok = Uninstall-CampusNet
+        if (-not $ok) { throw '卸载未完成，请检查计划任务或目录权限。' }
         Append-Log '已卸载。'
         [System.Windows.Forms.MessageBox]::Show('已卸载。可以关闭本窗口，或重新安装。', '完成', 'OK', 'Information') | Out-Null
         Update-Status
@@ -592,11 +666,12 @@ ZUA-Student 校园网的网页认证；网络掉线后也会自动重连。
 【常见问题】
 · 提示「密码错误」：密码输错或已改密码。可到 Edge 设置→密码 查看保存的密码。
 · 开机没自动登录：先看「打开日志」里最后几行；断网时也可用 Edge 手动登录。
-· 想临时关闭：点「暂停自动登录」；重启后自动恢复。
+· 想临时关闭：点「暂停自动登录」；请手动恢复。
+· 测试反馈：用「导出脱敏报告」保存最近 30 天的事件时间线。请勿发送原始日志或凭据。
 · 换电脑：在新电脑上重新运行本程序、重新安装即可。
 
 【安全与隐私】
-· 密码用 Windows DPAPI 加密保存在本机，仅本机可解密；不联网上传任何数据。
+· 密码用 Windows DPAPI 加密保存在本机，门户通过 HTTP 明文接收账号和密码，请仅在可信校园网使用。
 · 本工具只用于登录自己的校园网账号，请遵守学校网络管理规定，勿共享账号。
 "@
     [System.Windows.Forms.MessageBox]::Show($msg, '说明 / 常见问题', 'OK', 'Information') | Out-Null
@@ -621,7 +696,9 @@ function Start-Main {
         $script:timer.Start()
     })
     $form.Add_FormClosed({
-        try { $script:timer.Stop() } catch {}
+        $script:timer.Dispose()
+        $script:resultTimer.Dispose()
+        if ($script:probe) { $script:probe.Stop(); $script:probe.Dispose() }
     })
     [System.Windows.Forms.Application]::Run($form)
 }
@@ -635,20 +712,23 @@ if ($SelfTest) {
         Write-Host ('  ' + $f + ' : ' + (Test-Path (Join-Path $script:RuntimeSource $f)))
     }
     try {
-        $info = Get-CampusInstallInfo
-        Write-Host ('Installed=' + $info.Installed + '  TaskState=' + $info.TaskState + '  Paused=' + $info.Paused + '  Watcher=' + ($info.WatcherPids -join ','))
-    } catch { Write-Host ('状态读取失败: ' + $_.Exception.Message) }
-    try {
-        $st = Get-PortalState -TimeoutSec 3
-        Write-Host ('PortalState   = ' + $st.State)
-    } catch { Write-Host ('门户检测失败: ' + $_.Exception.Message) }
-    try {
-        $w = Get-WlanLocal
-        if ($w) { Write-Host ('WLAN          = ' + $w.IP + ' / ' + $w.MAC) } else { Write-Host 'WLAN          = 未连接' }
-    } catch { Write-Host ('WLAN 读取失败: ' + $_.Exception.Message) }
-    try {
         $form = New-MainForm
         Write-Host ('UI 构造完成，控件数 = ' + $form.Controls.Count)
+        Update-NetStatus
+        if (-not $script:probe -or -not $script:probeHandle.AsyncWaitHandle.WaitOne(20000)) { throw '后台检测超时' }
+        Complete-NetStatus
+        Write-Host $script:lblNet.Text
+        $sample = Join-Path $env:TEMP ('ZUA-report-' + [guid]::NewGuid() + '.log')
+        try {
+            $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+            Set-Content -LiteralPath $sample -Encoding UTF8 -Value "$stamp  异常: PRIVATE"
+            $report = New-SafeReport @{ TaskState='PRIVATE'; AccountId='PRIVATE'; LogFile=$sample; LogTail=@('登录失败 PRIVATE') }
+            if (($report | ConvertFrom-Json).history.events[0].event -ne 'exception') { throw '时间线测试失败' }
+        } finally { Remove-Item -LiteralPath $sample -ErrorAction SilentlyContinue }
+        if ($report -match 'PRIVATE' -or ($report | ConvertFrom-Json).recentFailures -ne 1) { throw '脱敏报告测试失败' }
+        if ($script:lblNet.Text -match '检测失败') { throw '后台检测失败' }
+        $script:timer.Dispose()
+        $script:resultTimer.Dispose()
         $form.Dispose()
     } catch {
         Write-Host ('UI 构造失败: ' + $_.Exception.Message)

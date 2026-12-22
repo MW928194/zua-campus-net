@@ -61,7 +61,7 @@ GET /webdisconnweb.do?wlanacname=ZZHK-ZAX-BRAS
            │    ├─ 填入 userId / passwd / isRemind / remInfo / desc_lb
            │    └─ POST /webauth.do?<urlParameter>
            ├─ 复查状态 → 记日志“登录成功”
-           └─ 循环：每 6 秒复查，掉线自动重登；连续失败指数退避（4s→15s→60s→…→10min）
+           └─ 循环：默认每 10 秒复查，掉线自动重登；连续失败指数退避（4s→15s→60s→…→10min）
 ```
 
 关键设计点：
@@ -69,7 +69,7 @@ GET /webdisconnweb.do?wlanacname=ZZHK-ZAX-BRAS
 - **SYSTEM 计划任务**：开机时即启动，早于用户登录/解锁；不依赖桌面会话。
 - **常驻循环**：不只是开机，全天掉线（会话到期、IP 变化、休眠唤醒）都会自动重连。
 - **动态参数**：`wlanuserip` / `mac` / `wlanacname` 等每次开机可能不同，所以不写死，从网关 302 或本机网卡现场取值。
-- **密码存储**：Windows DPAPI `LocalMachine` 作用域加密（SYSTEM 才能解密给守护进程用）；文件 ACL 限定 SYSTEM/Administrators/当前用户。
+- **密码存储**：Windows DPAPI `LocalMachine` 作用域加密，本机能读取密文的用户也能解密。安装目录和文件仅授权 SYSTEM 和 Administrators。
 - **失败退避**：连续失败按 4s→15s→60s→120s→300s→600s 退避，避免触发账号锁定。
 
 ## 三、目录与配置
@@ -78,8 +78,8 @@ GET /webdisconnweb.do?wlanacname=ZZHK-ZAX-BRAS
 
 | 文件 | 说明 |
 |---|---|
-| `config.json` | 门户地址与参数（换学校时改这里） |
-| `cred.dat` | DPAPI 加密的账号密码 |
+| `config.json` | 门户查询地址与参数，POST 目标另有限制 |
+| `cred.dat` | 学号和 DPAPI 加密的密码 |
 | `login.ps1` | 守护脚本 |
 | `portal-lib.ps1` | 门户协议函数库 |
 | `test.ps1` | 断网回环测试 |
@@ -98,9 +98,8 @@ GET /webdisconnweb.do?wlanacname=ZZHK-ZAX-BRAS
   "internetCheckSeconds": 60,
   "ssidRefreshSeconds": 15,
   "offCampusCheckSeconds": 15,
-  "offCampusProbeMinutes": 10,
   "maxLogBytes": 2097152,
-  "campusSsids": ["ZUA-*"],
+  "campusSsids": ["ZUA-Student"],
   "gatewayProbes": [
     "http://www.msftconnecttest.com/redirect",
     "http://connect.rom.miui.com/generate_204"
@@ -114,23 +113,22 @@ GET /webdisconnweb.do?wlanacname=ZZHK-ZAX-BRAS
 | `internetCheckSeconds` | 在线时抽检真实联网的间隔（秒），默认 60；用于识别"门户残留在线" |
 | `ssidRefreshSeconds` | SSID 缓存刷新间隔（秒），默认 15 |
 | `offCampusCheckSeconds` | 非校园网待机时的检查间隔（秒），默认 15 |
-| `offCampusProbeMinutes` | 非校园网待机多久做一次兜底完整探测（分钟），默认 10 |
 | `maxLogBytes` | 日志轮转阈值（字节），默认 2MB，0 表示不轮转 |
-| `campusSsids` | 校园网 SSID 列表，支持 `*` 通配符（默认 `ZUA-*`）。当当前 SSID 不匹配时判定为"不在校园网"并待机；留空 `[]` 则不做该判断 |
+| `campusSsids` | 按完整名称区分大小写匹配，旧默认 ZUA-* 仅匹配 ZUA-Student。空列表禁止提交 |
 | `wlanInterface` | 无线网卡名称，默认 `WLAN` |
 | `gatewayProbes` | 未认证时用于触发网关 302 的探测地址 |
 
-### 状态机概览（v1.2.5）
+### 状态机概览（v1.3.0）
 
 ```
 每轮循环：
   [心跳]  每 6 小时记一条（顺带检查日志轮转）
   [暂停]  存在 pause.flag → 等待（-Once 模式直接退出）
+  [网络变化] 地址或可用性变化时唤醒常规等待并清除网络缓存，保留失败退避
   [SSID]  每 ssidRefreshSeconds 刷新一次当前 Wi-Fi 名
   [非校园网] SSID 不属于 campusSsids → 只读 SSID 待机，不发任何网络请求；
-             待机满 offCampusProbeMinutes 做一次兜底完整探测
   门户状态？
-    ├─ Online  → 距上次公网抽检 < internetCheckSeconds → 视为在线，睡 onlineCheckSeconds
+    ├─ Online  → 上轮在线且距上次成功检测 < internetCheckSeconds → 视为在线，睡 onlineCheckSeconds
     │            └─ 到点了 → 真实联网探测
     │                  ├─ 通  → 在线
     │                  └─ 不通 → 判定"门户残留在线"，强制重新认证（退避 10/30/120/300/600s）
@@ -140,17 +138,17 @@ GET /webdisconnweb.do?wlanacname=ZZHK-ZAX-BRAS
     └─ Offline/Unknown → 抓登录页 → 填表 → POST → 复查真实联网
 ```
 
-## 四、适配其他学校
+## 四、认证范围和报告
 
-如果你们学校的校园网也是“网页认证”：
+表单提交目标固定为 `http://202.196.169.166`。仅修改配置无法适配其他学校。静态 IP 和网络名称检查无法验证门户身份，HTTP 仍有明文传输风险。
 
-1. 用浏览器 F12 → 网络，抓一次登录请求，拿到登录 URL、表单字段、密码是否加密；
-2. 改 `portal-lib.ps1` 里的：
-   - `Build-LoginUrl`（登录页地址与参数）
-   - `Get-PortalState`（如何判断在线）
-   - `Try-Login` 的字段填充（`userId`/`passwd` 字段名可能不同）
-3. 改 `config.json` 的门户地址。
-4. 如果密码是 JS 加密的（例如深澜 `info` 字段），需要复刻加密算法，或改用无头浏览器方案。
+导出时读取 `login.log.1` 和 `login.log` 最近 30 天可用记录，按白名单转换为事件代码。若 Windows 事件日志可用，补充首条程序记录前最多 3 分钟起的系统启动及 WLAN 事件。时间为本机时间，精度为秒。没有匹配的系统事件时，对应的 sources 标志为 false。
+
+- `watcher_start` 到 `login_ok` 可衡量一次守护启动后的登录耗时。先确认期间没有切网、长时间待机或手动测试。
+- `already_online` 表示当时已有连接，统计时与新登录分开。
+- `portal_unreachable` 表示暂时无法访问门户，可能还没有发送登录表单。
+- `reauth_ok` 与 `reauth_failed` 表示门户在线但公网检测未通过后主动重新认证的结果。
+- `recentFailures` 和 `recentCredentialErrors` 只统计最近 40 行，跨日分析请用 `history.events`。
 
 ## 五、已知限制
 

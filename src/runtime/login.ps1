@@ -53,7 +53,6 @@ if ([int]$script:cfg.onlineCheckSeconds -lt 3) { $script:cfg.onlineCheckSeconds 
 if ([int]$script:cfg.internetCheckSeconds -lt 10) { $script:cfg.internetCheckSeconds = 10 }
 if ([int]$script:cfg.ssidRefreshSeconds -lt 5) { $script:cfg.ssidRefreshSeconds = 5 }
 if ([int]$script:cfg.offCampusCheckSeconds -lt 5) { $script:cfg.offCampusCheckSeconds = 5 }
-if ([double]$script:cfg.offCampusProbeMinutes -lt 1) { $script:cfg.offCampusProbeMinutes = 1 }
 if ([int64]$script:cfg.maxLogBytes -lt 0) { $script:cfg.maxLogBytes = 0 }
 
 # ---------- 诊断模式（不需要凭据） ----------
@@ -124,13 +123,13 @@ function Try-Login {
         if ($state.LoginUrl) { $loginUrl = $state.LoginUrl }
         if (-not $loginUrl) {
             $gw = Find-GatewayLoginUrl
-            if ($gw -eq '__ONLINE__') { return [pscustomobject]@{ Success = $true; Message = '网关显示已在线' } }
-            if ($gw) { $loginUrl = $gw }
+            if ($gw -eq '__ONLINE__' -and (Test-InternetReachable)) { return [pscustomobject]@{ Success = $true; Message = '网关显示已在线' } }
+            if ($gw -and $gw -ne '__ONLINE__') { $loginUrl = $gw }
         }
     }
     if (-not $loginUrl) { $loginUrl = Build-LoginUrl -Wlan $Wlan }
     $loginUrl = Complete-LoginUrl -Url $loginUrl -Wlan $Wlan
-    Write-Log "登录页: $loginUrl"
+    Write-Log '正在获取登录页'
 
     $jar = New-Object System.Net.CookieContainer
     $page = Invoke-Http -Url $loginUrl -Cookies $jar -TimeoutSec 10
@@ -139,9 +138,7 @@ function Try-Login {
     }
     $fields = Get-HtmlInputs -Html $page.Content
     if ($fields.Count -lt 3) {
-        $snip = ''
-        if ($page.Content) { $snip = $page.Content.Substring(0, [Math]::Min(120, $page.Content.Length)) }
-        return [pscustomobject]@{ Success = $false; Message = "登录页解析失败(字段 $($fields.Count)): $snip" }
+        return [pscustomobject]@{ Success = $false; Message = "登录页解析失败(字段 $($fields.Count))" }
     }
     $fields['userId'] = $script:userId
     $fields['passwd'] = $script:pwd
@@ -160,16 +157,20 @@ function Try-Login {
 
     $hasSuccess = ($resp.Content -match 'id="auth_success"|id="connUserId"')
     $hasLoginForm = ($resp.Content -match 'id="goLoginForm"')
-    # 成功判定：以"真实能上网"为准（门户状态可能残留旧会话，见 v1.2.3 修复）
-    $reachable = $false
-    for ($i = 0; $i -lt 5; $i++) {
-        Start-Sleep -Milliseconds 1000
-        if (Test-InternetReachable) { $reachable = $true; break }
+    $err = Extract-PortalError -Html $resp.Content
+    if (Test-CredentialError $err) {
+        if (-not $Force) {
+            $script:authBlocked = $true
+            Set-Content -LiteralPath $script:PauseFile -Value 'credential-error' -Encoding ASCII
+            $script:authBlocked = $false
+        }
+        return [pscustomobject]@{ Success = $false; Message = '账号或密码被拒绝，请更新凭据'; ErrorText = $err }
     }
-    if (-not $reachable) {
-        # 兜底：个别网络会拦截连通性探测；门户确认在线且响应含成功标记时也视为成功
-        $st = Get-PortalState
-        if ($st.State -eq 'Online' -and $hasSuccess) { $reachable = $true }
+    # 两轮，每轮等待 1 秒并依次请求两个端点，单请求超时 3 秒。
+    $reachable = $false
+    for ($i = 0; $i -lt 2; $i++) {
+        Start-Sleep -Seconds 1
+        if (Test-InternetReachable) { $reachable = $true; break }
     }
     if ($reachable) {
         return [pscustomobject]@{
@@ -178,7 +179,6 @@ function Try-Login {
             ErrorText = ''; HasSuccessMarker = $hasSuccess; HasLoginForm = $hasLoginForm
         }
     }
-    $err = Extract-PortalError -Html $resp.Content
     $msg = "登录失败: POST HTTP $($resp.Status)，响应 $($resp.Content.Length) 字节"
     if ($err) { $msg = $msg + "，门户提示: $err" }
     return [pscustomobject]@{
@@ -214,10 +214,9 @@ if (-not $Once -and -not $Force) {
 $fail = 0
 $lastState = ''
 $lastHeartbeat = Get-Date
-$lastInternetCheck = Get-Date
+$lastInternetCheck = [datetime]::MinValue
 $ssidCache = ''
 $ssidCheckedAt = [datetime]::MinValue
-$offCampusCycles = 0
 
 # 日志轮转：超过 maxLogBytes 就备份成 login.log.1，避免常驻进程长期运行把日志写爆
 function Invoke-LogRotate {
@@ -231,10 +230,38 @@ function Invoke-LogRotate {
     } catch {}
 }
 Invoke-LogRotate
-Write-Log 'watcher started v1.2.5'
+if ($Once) { Write-Log 'manual once v1.3.0' } else { Write-Log 'watcher started v1.3.0' }
 
-# 非校园网待机时，多少轮做一次兜底完整探测（防 SSID 判断失误导致永久待机）
-$offCampusProbeEvery = [Math]::Max(1, [int]([double]$script:cfg.offCampusProbeMinutes * 60 / [int]$script:cfg.offCampusCheckSeconds))
+$unknownCount = 0
+$script:authBlocked = $false
+# 回调只发信号，PowerShell 主线程负责刷新。暂停和失败退避不受事件影响。
+$script:networkSignal = $null
+if (-not $Once) {
+    try {
+        Add-Type -TypeDefinition @"
+using System.Net.NetworkInformation;
+using System.Threading;
+public static class CampusNetworkEvents {
+    public static readonly AutoResetEvent Signal = new AutoResetEvent(false);
+    static CampusNetworkEvents() {
+        NetworkChange.NetworkAddressChanged += delegate { Signal.Set(); };
+        NetworkChange.NetworkAvailabilityChanged += delegate { Signal.Set(); };
+    }
+}
+"@
+        $script:networkSignal = [CampusNetworkEvents]::Signal
+    } catch { Write-Log '网络变化监听不可用，继续定时检查' }
+}
+function Wait-NetworkChange([int]$Seconds) {
+    if (-not $script:networkSignal) { Start-Sleep -Seconds $Seconds; return }
+    if ($script:networkSignal.WaitOne([timespan]::FromSeconds($Seconds))) {
+        Start-Sleep -Milliseconds 400
+        [void]$script:networkSignal.Reset()
+        $script:ssidCheckedAt = [datetime]::MinValue
+        $script:lastInternetCheck = [datetime]::MinValue
+        $script:unknownCount = 0
+    }
+}
 
 while ($true) {
     try {
@@ -246,7 +273,7 @@ while ($true) {
             $lastHeartbeat = Get-Date
             Invoke-LogRotate
         }
-        if ((Test-Path $script:PauseFile) -and -not $IgnorePause) {
+        if ($script:authBlocked -or ((Test-Path $script:PauseFile) -and -not $IgnorePause)) {
             if ($lastState -ne 'paused') {
                 Write-Log '检测到 pause.flag，暂停自动登录'
                 $lastState = 'paused'
@@ -260,45 +287,32 @@ while ($true) {
             $ssidCache = Get-CurrentSsid
             $ssidCheckedAt = Get-Date
         }
-        $st = $null
-        # ---- 非校园网快速路径（如手机热点）：只读 SSID，不向校园门户发任何请求 ----
-        # 这样在热点上不会每轮都卡 8 秒超时，也省电；SSID 一回到校园网就自动恢复登录。
-        if ($ssidCache -and -not (Test-CampusSsid -Ssid $ssidCache)) {
-            if ($lastState -ne ('off-campus:' + $ssidCache)) {
-                Write-Log ("当前 Wi-Fi「" + $ssidCache + "」不是校园网，待机中（切回校园网后会自动登录）")
-                $lastState = 'off-campus:' + $ssidCache
-                $offCampusCycles = 0
-            }
-            $offCampusCycles++
-            if ($Once) { Write-Log '当前不在校园网，退出'; exit 1 }
-            if ($offCampusCycles -lt $offCampusProbeEvery) {
-                Start-Sleep -Seconds ([int]$script:cfg.offCampusCheckSeconds)
-                continue
-            }
-            # 待机够久：做一次兜底探测。只有门户真的可达（说明 SSID 判断可能不对）才继续正常流程，
-            # 否则继续安静待机，绝不在热点上反复尝试登录。
-            $offCampusCycles = 0
-            $probe = Get-PortalState
-            if ($probe.State -eq 'Online' -or $probe.State -eq 'Offline') {
-                Write-Log ("注意：当前 Wi-Fi「" + $ssidCache + "」不在 campusSsids 里，但校园门户可达，按校园网继续处理（可把该名称补进 config.json 的 campusSsids）")
-                $st = $probe
-            } else {
-                Start-Sleep -Seconds ([int]$script:cfg.offCampusCheckSeconds)
-                continue
-            }
-        } else {
-            $offCampusCycles = 0
+        if (-not $ssidCache) {
+            if ($Once) { Write-Log '无法确认 Wi-Fi'; exit 1 }
+            if ($lastState -ne 'unknown') { Write-Log '等待识别 Wi-Fi'; $lastState = 'unknown' }
+            $ssidCheckedAt = [datetime]::MinValue
+            $unknownCount++
+            if ($unknownCount -le 10) { Wait-NetworkChange -Seconds 2 }
+            else { Wait-NetworkChange -Seconds 15 }
+            continue
         }
-        if (-not $st) { $st = Get-PortalState }
+        $unknownCount = 0
+        if (-not (Test-CampusSsid -Ssid $ssidCache)) {
+            if ($lastState -ne 'off-campus') { Write-Log '非校园网，待机中'; $lastState = 'off-campus' }
+            if ($Once) { exit 1 }
+            Wait-NetworkChange -Seconds ([int]$script:cfg.offCampusCheckSeconds)
+            continue
+        }
+        $st = Get-PortalState
         if ($st.State -eq 'Online') {
             # 二次确认：门户说在线，还要真的能上网（防止门户/BRAS 会话状态残留）。
             # 公网探测不必每轮都做，按 internetCheckSeconds 抽检，减少无谓请求。
             $internetElapsed = ((Get-Date) - $lastInternetCheck).TotalSeconds
-            if ($internetElapsed -lt [int]$script:cfg.internetCheckSeconds) {
+            if ($lastState -eq 'online' -and $internetElapsed -lt [int]$script:cfg.internetCheckSeconds) {
                 if ($lastState -ne 'online') { Write-Log '网络已在线'; $lastState = 'online' }
                 $fail = 0
                 if ($Once) { exit 0 }
-                Start-Sleep -Seconds ([int]$script:cfg.onlineCheckSeconds)
+                Wait-NetworkChange -Seconds ([int]$script:cfg.onlineCheckSeconds)
                 continue
             }
             if (Test-InternetReachable) {
@@ -306,16 +320,16 @@ while ($true) {
                 if ($lastState -ne 'online') { Write-Log '网络已在线'; $lastState = 'online' }
                 $fail = 0
                 if ($Once) { exit 0 }
-                Start-Sleep -Seconds ([int]$script:cfg.onlineCheckSeconds)
+                Wait-NetworkChange -Seconds ([int]$script:cfg.onlineCheckSeconds)
                 continue
             }
-            $lastInternetCheck = Get-Date
+            $lastInternetCheck = [datetime]::MinValue
             # 门户残留"在线"但实际被网关拦截：强制重新认证一次
             if ($lastState -ne 'portal-stale') { Write-Log '门户显示在线但实际无法上网（会话状态残留），尝试重新认证...'; $lastState = 'portal-stale' }
             $w = Get-WlanLocal
             if (-not $w) {
                 if ($Once) { Write-Log 'WLAN 未就绪，退出'; exit 1 }
-                Start-Sleep -Seconds 5
+                Wait-NetworkChange -Seconds 5
                 continue
             }
             $r = Try-Login -Wlan $w -IgnoreOnline
@@ -325,11 +339,12 @@ while ($true) {
                 $lastState = 'online'
                 $lastInternetCheck = Get-Date
                 if ($Once) { exit 0 }
-                Start-Sleep -Seconds 3
+                Wait-NetworkChange -Seconds 3
             } else {
                 $fail++
                 Write-Log ('重新认证失败(' + $fail + '): ' + $r.Message)
                 if ($Once) { exit 1 }
+                if (Test-CredentialError $r.ErrorText) { continue }
                 $staleWaits = @(10, 30, 120, 300, 600)
                 $staleWait = $staleWaits[[Math]::Min($fail - 1, $staleWaits.Count - 1)]
                 Write-Log ('等待 ' + $staleWait + ' 秒后重试')
@@ -347,9 +362,8 @@ while ($true) {
                         Write-Log ("当前 Wi-Fi「" + $ssidCache + "」不是校园网，待机中（切回校园网后会自动登录）")
                         $lastState = 'off-campus:' + $ssidCache
                     }
-                    $offCampusCycles = 1
                     if ($Once) { Write-Log '当前不在校园网，退出'; exit 1 }
-                    Start-Sleep -Seconds ([int]$script:cfg.offCampusCheckSeconds)
+                    Wait-NetworkChange -Seconds ([int]$script:cfg.offCampusCheckSeconds)
                     continue
                 }
                 $wInfo = Get-WlanLocal
@@ -361,14 +375,14 @@ while ($true) {
                 $lastState = 'unreachable'
             }
             if ($Once) { Write-Log '网络不可达，退出'; exit 1 }
-            Start-Sleep -Seconds 5
+            Wait-NetworkChange -Seconds 5
             continue
         }
         $w = Get-WlanLocal
         if (-not $w) {
             if ($lastState -ne 'wlan-down') { Write-Log 'Wi-Fi 未连接/未取得 IP，等待...'; $lastState = 'wlan-down' }
             if ($Once) { Write-Log 'WLAN 未就绪，退出'; exit 1 }
-            Start-Sleep -Seconds 5
+            Wait-NetworkChange -Seconds 5
             continue
         }
         if ($lastState -ne 'offline') { Write-Log '网络未认证，尝试登录...'; $lastState = 'offline' }
@@ -379,17 +393,18 @@ while ($true) {
             $lastState = 'online'
             $lastInternetCheck = Get-Date
             if ($Once) { exit 0 }
-            Start-Sleep -Seconds 5
+            Wait-NetworkChange -Seconds 5
         } else {
             $fail++
             Write-Log "第 $fail 次失败: $($r.Message)"
             # 账号/密码类错误给出明确指引（同学最常见的问题就是改过密码没更新凭据）
-            if ($r.ErrorText -and ($r.ErrorText -match '密码|用户|账号|不存在|错')) {
+            if (Test-CredentialError $r.ErrorText) {
                 Write-Log '提示：门户提示账号或密码有问题。若密码已修改，请重新打开 GUI 点「一键安装 / 更新凭据」。'
             } elseif ($fail -eq 3) {
                 Write-Log '提示：已连续失败 3 次，可用 GUI 的「快速自检」或「诊断.bat」查看详细情况。'
             }
             if ($Once) { exit 1 }
+            if (Test-CredentialError $r.ErrorText) { continue }
             $waits = @(4, 15, 60, 120, 300, 600)
             $wait = $waits[[Math]::Min($fail - 1, $waits.Count - 1)]
             Write-Log "等待 $wait 秒后重试"
